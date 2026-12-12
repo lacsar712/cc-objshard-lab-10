@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from db import audit, connect, now_iso
+from db import audit_with, connect, now_iso, write_txn
+from services.outbound_lock import annotate_bucket, guard_bucket_status, locked_buckets, reconcile
 from services.policy import validate_status
 
 _NUM = ('quota_gb',)
@@ -16,13 +17,15 @@ def list_items(limit: int = 200) -> list[dict[str, Any]]:
             "SELECT * FROM bucket_book ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
-    return [dict(r) for r in rows]
+        locked = locked_buckets(conn)
+    return [annotate_bucket(dict(r), locked) for r in rows]
 
 
 def get_item(item_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         row = conn.execute("SELECT * FROM bucket_book WHERE id=?", (item_id,)).fetchone()
-    return dict(row) if row else None
+        locked = locked_buckets(conn)
+    return annotate_bucket(dict(row), locked) if row else None
 
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -44,34 +47,43 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['bucket_code', 'region_code', 'quota_gb', 'storage_class', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(col) for col in cols]
     placeholders = ", ".join("?" for _ in cols)
-    with connect() as conn:
+    with write_txn() as conn:
+        # 有效出站票下，同代号的草稿主行也不得再写入。
+        guard_bucket_status(conn, str(data.get("bucket_code") or ""), str(data.get("status") or ""))
         cur = conn.execute(
             "INSERT INTO bucket_book (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
             values,
         )
-        conn.commit()
         item_id = int(cur.lastrowid)
-    audit("bucket_book", item_id, "create", "桶册登记写入", actor)
+        audit_with(conn, "bucket_book", item_id, "create", "桶册登记写入", actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
     return item
 
 
-def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
+def validate_status_change(status: str) -> None:
     if not status:
         raise ValueError("状态不能为空")
     validate_status("bucket_book", status)
-    old = get_item(item_id)
-    if not old:
-        raise ValueError("记录不存在")
-    with connect() as conn:
+
+
+def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
+    # 先做纯语法校验，避免拿非法状态去开事务。
+    validate_status_change(status)
+    # 「先读后写」整个放进 BEGIN IMMEDIATE：两路并发草稿回写会排队，
+    # 后到的一路重新读到已提交的桶主行状态，不会造成主行双写。
+    with write_txn() as conn:
+        row = conn.execute("SELECT * FROM bucket_book WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            raise ValueError("记录不存在")
+        old = dict(row)
+        guard_bucket_status(conn, str(old.get("bucket_code") or ""), status)
         conn.execute(
             "UPDATE bucket_book SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
         )
-        conn.commit()
-    audit("bucket_book", item_id, "status", str(old.get("status")) + " -> " + status, actor)
+        audit_with(conn, "bucket_book", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("记录不存在")
@@ -81,14 +93,19 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
 def summarize() -> dict[str, Any]:
     rows = list_items(500)
     by_status: dict[str, int] = {}
+    locked = 0
     for row in rows:
         label = str(row.get("status") or "未知")
         by_status[label] = by_status.get(label, 0) + 1
+        if row.get("outbound_lock") == "有效":
+            locked += 1
     return {
         "title": "桶册登记",
         "table": "bucket_book",
         "total": len(rows),
         "by_status": by_status,
+        "outbound_locked": locked,
+        "reconcile": reconcile(),
     }
 
 
@@ -108,6 +125,11 @@ def page_bundle() -> dict[str, Any]:
         "note": "桶册登记承接对象分片主链，下游联读走完整性门闩。",
         "key_field": "bucket_code",
     }
+
+
+def reconcile_report() -> dict[str, Any]:
+    """给页面的对账视图：出站票是否与桶册边对得上。"""
+    return reconcile()
 
 def buck_check_01() -> str:
     """值班核对 1：桶册登记与分片完整性链对照。"""

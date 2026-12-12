@@ -111,6 +111,26 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
         except PermissionError:
             return _finish(json_bytes({"error": "未登录"}, 401))
         return _finish(json_bytes(gate.snapshot(req.query.get("ref") or "")))
+    if method == "GET" and path == "/api/reconcile":
+        try:
+            require_login(req)
+        except PermissionError:
+            return _finish(json_bytes({"error": "未登录"}, 401))
+        from services.outbound_lock import reconcile
+
+        return _finish(json_bytes(reconcile()))
+    if method == "GET" and path.startswith("/api/sessions/detail/"):
+        try:
+            require_login(req)
+        except PermissionError:
+            return _finish(json_bytes({"error": "未登录"}, 401))
+        from services import sessions_svc
+
+        session_no = path[len("/api/sessions/detail/") :]
+        detail = sessions_svc.get_detail(session_no)
+        if not detail:
+            return _finish(json_bytes({"error": "会话不存在"}, 404))
+        return _finish(json_bytes({"item": detail}))
     if method == "GET" and path == "/api/gate/triage":
         try:
             require_login(req)
@@ -140,7 +160,17 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
         payload = body or {}
         action = path.rsplit("/", 1)[-1]
         if action == "open":
-            result = shard_core.new_upload_id(str(payload.get("bucket") or ""), str(payload.get("object_key") or ""))
+            bucket = str(payload.get("bucket") or "")
+            # 有效出站票下关闭该桶的新分片写入入口。
+            from db import connect
+            from services.outbound_lock import guard_session_open
+
+            try:
+                with connect() as conn:
+                    guard_session_open(conn, bucket)
+            except ValueError as exc:
+                return _finish(json_bytes({"status": "失败", "reason": str(exc)}, 409))
+            result = shard_core.new_upload_id(bucket, str(payload.get("object_key") or ""))
         elif action == "accept":
             hx = str(payload.get("hex") or "")
             try:

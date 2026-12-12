@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -126,9 +127,36 @@ def now_iso() -> str:
 
 
 def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path())
+    # ``timeout`` lets concurrent writers wait for the SQLite lock instead of
+    # failing fast with "database is locked".
+    conn = sqlite3.connect(db_path(), timeout=15)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+@contextmanager
+def write_txn():
+    """Serialised read-modify-write transaction.
+
+    ``BEGIN IMMEDIATE`` takes the RESERVED lock up front, so two requests that
+    both try to rewrite the same master row queue behind each other instead of
+    interleaving and double-writing it.
+    """
+    conn = sqlite3.connect(db_path(), timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.isolation_level = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
 
 
 def ensure_db() -> None:
@@ -144,3 +172,11 @@ def audit(table: str, row_id: int, action: str, detail: str, actor: str) -> None
             (table, row_id, action, detail, actor, now_iso()),
         )
         conn.commit()
+
+
+def audit_with(conn: sqlite3.Connection, table: str, row_id: int, action: str, detail: str, actor: str) -> None:
+    """Audit inside an already-open transaction so it commits atomically."""
+    conn.execute(
+        "INSERT INTO audit_log(table_name, row_id, action, detail, actor, created_at) VALUES (?,?,?,?,?,?)",
+        (table, row_id, action, detail, actor, now_iso()),
+    )

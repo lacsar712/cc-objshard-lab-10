@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from db import audit, connect, now_iso
+from db import audit_with, connect, now_iso, write_txn
+from services.outbound_lock import (
+    annotate_session,
+    guard_session_open,
+    locked_buckets,
+    reconcile,
+)
 from services.policy import validate_status
 
 _NUM = ('part_size', 'declared_parts')
@@ -16,13 +22,33 @@ def list_items(limit: int = 200) -> list[dict[str, Any]]:
             "SELECT * FROM shard_session ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
-    return [dict(r) for r in rows]
+        locked = locked_buckets(conn)
+    return [annotate_session(dict(r), locked) for r in rows]
 
 
 def get_item(item_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         row = conn.execute("SELECT * FROM shard_session WHERE id=?", (item_id,)).fetchone()
-    return dict(row) if row else None
+        locked = locked_buckets(conn)
+    return annotate_session(dict(row), locked) if row else None
+
+
+def get_detail(session_no: str) -> dict[str, Any] | None:
+    """分片会话详情：带出该桶的锁定状态与新分片写入入口开关。"""
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM shard_session WHERE session_no=?", (session_no,)).fetchone()
+        if not row:
+            return None
+        locked = locked_buckets(conn)
+        parts = [
+            dict(part)
+            for part in conn.execute(
+                "SELECT * FROM shard_part WHERE session_no=? ORDER BY id", (session_no,)
+            ).fetchall()
+        ]
+    detail = annotate_session(dict(row), locked)
+    detail["parts"] = parts
+    return detail
 
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -44,14 +70,15 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['session_no', 'bucket_code', 'object_key', 'part_size', 'declared_parts', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(col) for col in cols]
     placeholders = ", ".join("?" for _ in cols)
-    with connect() as conn:
+    with write_txn() as conn:
+        # 有效出站票下，该桶的新分片会话入口一律关闭。
+        guard_session_open(conn, str(data.get("bucket_code") or ""))
         cur = conn.execute(
             "INSERT INTO shard_session (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
             values,
         )
-        conn.commit()
         item_id = int(cur.lastrowid)
-    audit("shard_session", item_id, "create", "分片会话写入", actor)
+        audit_with(conn, "shard_session", item_id, "create", "分片会话写入", actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
@@ -62,16 +89,19 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     if not status:
         raise ValueError("状态不能为空")
     validate_status("shard_session", status)
-    old = get_item(item_id)
-    if not old:
-        raise ValueError("记录不存在")
-    with connect() as conn:
+    with write_txn() as conn:
+        row = conn.execute("SELECT * FROM shard_session WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            raise ValueError("记录不存在")
+        old = dict(row)
+        # 有效出站票下只拦「继续可写」的目标状态；收尾（已合并/已签发等）仍可流转。
+        if status in {"草稿", "进行中"}:
+            guard_session_open(conn, str(old.get("bucket_code") or ""))
         conn.execute(
             "UPDATE shard_session SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
         )
-        conn.commit()
-    audit("shard_session", item_id, "status", str(old.get("status")) + " -> " + status, actor)
+        audit_with(conn, "shard_session", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("记录不存在")
@@ -81,14 +111,20 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
 def summarize() -> dict[str, Any]:
     rows = list_items(500)
     by_status: dict[str, int] = {}
+    locked = 0
     for row in rows:
         label = str(row.get("status") or "未知")
         by_status[label] = by_status.get(label, 0) + 1
+        if row.get("outbound_lock") == "有效":
+            locked += 1
     return {
         "title": "分片会话",
         "table": "shard_session",
         "total": len(rows),
         "by_status": by_status,
+        "outbound_locked": locked,
+        "new_shard_open": sum(1 for row in rows if row.get("new_shard_open")),
+        "reconcile": reconcile(),
     }
 
 

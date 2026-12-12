@@ -2,9 +2,34 @@
 (function () {
   const api = "/api/sessions";
   const title = "分片会话";
+  function lockBadge(row) {
+    if (row && row.outbound_lock === "有效") {
+      return '<span class="chip warn">已出站锁定 · 新分片入口关闭</span> <span class="muted">' +
+        (row.lock_reason || "") + (row.lock_sign_no ? "（" + row.lock_sign_no + "）" : "") + "</span>";
+    }
+    return '<span class="chip ok">可开新分片</span>';
+  }
+  async function showDetail(sessionNo) {
+    const box = document.getElementById("session-detail-box");
+    if (!box) return;
+    if (!sessionNo) { box.textContent = "请填写会话号。"; return; }
+    const data = await OS.get(api + "/detail/" + encodeURIComponent(sessionNo));
+    const item = data.item || {};
+    const open = item.new_shard_open ? '<span class="chip ok">新分片入口开启</span>' : '<span class="chip warn">新分片入口关闭</span>';
+    box.innerHTML = "<p>" + item.session_no + " · " + item.bucket_code + " · " + lockBadge(item) + "</p>" +
+      "<p>" + open + " <span class=\"muted\">" + (item.new_shard_reason || "") + "</span></p>" +
+      "<p class=\"muted\">落盘片数：" + ((item.parts || []).length) + "</p>";
+  }
   async function refresh() {
     const rows = await OS.get(api);
     OS.renderTable(document.getElementById("data-table"), rows.items || [], ["id", "status", "session_no"]);
+    const lockedBox = document.getElementById("session-lock-box");
+    if (lockedBox) {
+      const locked = (rows.items || []).filter((row) => row.outbound_lock === "有效");
+      lockedBox.innerHTML = locked.length
+        ? locked.map((row) => "<div>" + row.session_no + " · " + row.bucket_code + " · " + lockBadge(row) + "</div>").join("")
+        : '<p class="muted">当前没有受有效出站票锁定的会话。</p>';
+    }
     const sum = await OS.get(api + "/summary");
     document.getElementById("summary-box").textContent = JSON.stringify(sum, null, 2);
     const chk = await OS.get(api + "/checks");
@@ -44,6 +69,8 @@
       } catch (ex) { OS.flash(ex, true); }
     };
 
+    const bd = document.getElementById("btn-detail");
+    if (bd) bd.onclick = () => showDetail(document.getElementById("detail-session").value.trim()).catch((ex) => OS.flash(ex, true));
   }
   function start() {
     bind();

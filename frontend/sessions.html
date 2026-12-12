@@ -28,6 +28,18 @@
       <div id="data-table"></div>
     </section>
     <section class="card">
+      <h2>会话详情 · 新分片入口</h2>
+      <div class="row">
+        <label>会话号<input id="detail-session" placeholder="SES-OK" /></label>
+        <button type="button" id="btn-detail">查看详情</button>
+      </div>
+      <div id="session-detail-box" class="muted">选择会话查看新分片写入入口状态。</div>
+    </section>
+    <section class="card">
+      <h2>出站锁定</h2>
+      <div id="session-lock-box" class="muted">加载中…</div>
+    </section>
+    <section class="card">
       <h2>本页写入</h2>
       <form id="action-form" class="grid-form" data-write-only>
         <label>会话号<input name="session_no" type="text" required /></label>

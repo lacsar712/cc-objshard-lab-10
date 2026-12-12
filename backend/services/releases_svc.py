@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from db import audit, connect, now_iso
+from db import audit_with, connect, now_iso, write_txn
+from services.outbound_lock import (
+    DRAFT_STATES,
+    annotate_release,
+    locked_buckets,
+    reconcile,
+    release_link_map,
+    ticket_state,
+)
 from services.policy import validate_status
 
 _NUM = ()
@@ -16,13 +24,17 @@ def list_items(limit: int = 200) -> list[dict[str, Any]]:
             "SELECT * FROM outbound_sign ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
-    return [dict(r) for r in rows]
+        locked = locked_buckets(conn)
+        links = release_link_map(conn)
+    return [annotate_release(dict(r), locked, links) for r in rows]
 
 
 def get_item(item_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         row = conn.execute("SELECT * FROM outbound_sign WHERE id=?", (item_id,)).fetchone()
-    return dict(row) if row else None
+        locked = locked_buckets(conn)
+        links = release_link_map(conn)
+    return annotate_release(dict(row), locked, links) if row else None
 
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -44,14 +56,13 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['sign_no', 'merge_no', 'signer', 'ticket', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(col) for col in cols]
     placeholders = ", ".join("?" for _ in cols)
-    with connect() as conn:
+    with write_txn() as conn:
         cur = conn.execute(
             "INSERT INTO outbound_sign (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
             values,
         )
-        conn.commit()
         item_id = int(cur.lastrowid)
-    audit("outbound_sign", item_id, "create", "出站签发写入", actor)
+        audit_with(conn, "outbound_sign", item_id, "create", "出站签发写入", actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
@@ -62,33 +73,52 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     if not status:
         raise ValueError("状态不能为空")
     validate_status("outbound_sign", status)
-    old = get_item(item_id)
-    if not old:
-        raise ValueError("记录不存在")
-    with connect() as conn:
+    with write_txn() as conn:
+        row = conn.execute("SELECT * FROM outbound_sign WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            raise ValueError("记录不存在")
+        old = dict(row)
+        # 票面回退成草稿等同撤销出站：只有本来就没有有效锁定关系时才允许，
+        # 避免「有效票面 + 草稿桶」并写在同一只桶上。
+        if status in DRAFT_STATES and ticket_state(old.get("status")) == "有效":
+            links = release_link_map(conn)
+            link = links.get(str(old.get("sign_no") or "")) or {}
+            bucket = str(link.get("bucket_code") or "")
+            if bucket and bucket in locked_buckets(conn):
+                raise ValueError(
+                    "有效出站票不能直接回退草稿：请先依规作废出站票（已过期/已中止），再退回草稿"
+                )
         conn.execute(
             "UPDATE outbound_sign SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
         )
-        conn.commit()
-    audit("outbound_sign", item_id, "status", str(old.get("status")) + " -> " + status, actor)
+        audit_with(conn, "outbound_sign", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("记录不存在")
     return item
 
 
+def reconcile_report() -> dict[str, Any]:
+    return reconcile()
+
+
 def summarize() -> dict[str, Any]:
     rows = list_items(500)
     by_status: dict[str, int] = {}
+    by_ticket_state: dict[str, int] = {}
     for row in rows:
         label = str(row.get("status") or "未知")
         by_status[label] = by_status.get(label, 0) + 1
+        state = str(row.get("ticket_state") or ticket_state(row.get("status")))
+        by_ticket_state[state] = by_ticket_state.get(state, 0) + 1
     return {
         "title": "出站签发",
         "table": "outbound_sign",
         "total": len(rows),
         "by_status": by_status,
+        "by_ticket_state": by_ticket_state,
+        "reconcile": reconcile(),
     }
 
 

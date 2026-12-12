@@ -2,9 +2,29 @@
 (function () {
   const api = "/api/releases";
   const title = "出站签发";
+  function ticketBadge(row) {
+    const state = row.ticket_state || "";
+    const cls = state === "已作废" ? "ok" : "warn";
+    return '<span class="chip ' + cls + '">票面' + state + "</span>";
+  }
   async function refresh() {
     const rows = await OS.get(api);
     OS.renderTable(document.getElementById("data-table"), rows.items || [], ["id", "status", "sign_no"]);
+    const box = document.getElementById("release-lock-box");
+    if (box) {
+      const items = rows.items || [];
+      box.innerHTML = items.length
+        ? items.map((row) => "<div>" + row.sign_no + " · " + ticketBadge(row) + " " +
+            (row.bucket_code ? "承载桶 " + row.bucket_code + " · " : "") +
+            (row.outbound_lock === "有效" ? '<span class="chip warn">已锁定桶</span>' : '<span class="chip ok">未锁定</span>') +
+            "</div>").join("")
+        : '<p class="muted">暂无出站票据。</p>';
+    }
+    const rec = await OS.get("/api/reconcile");
+    const recBox = document.getElementById("reconcile-box");
+    if (recBox) {
+      recBox.textContent = JSON.stringify(rec, null, 2);
+    }
     const sum = await OS.get(api + "/summary");
     document.getElementById("summary-box").textContent = JSON.stringify(sum, null, 2);
     const chk = await OS.get(api + "/checks");

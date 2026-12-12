@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from db import connect
+from services.outbound_lock import annotate_bucket, annotate_session, locked_buckets, reconcile
 from services.shard_core import probe_manifest, session_decision
 
 TABLES = [('buckets', 'bucket_book', '桶册登记'), ('sessions', 'shard_session', '分片会话'), ('parts', 'shard_part', '分片落盘'), ('etags', 'etag_chain', 'ETag链核验'), ('completes', 'merge_complete', '合并完成'), ('lifecycles', 'lifecycle_policy', '生命周期策略'), ('releases', 'outbound_sign', '出站签发')]
@@ -22,7 +23,10 @@ def snapshot(ref: str = "") -> dict[str, Any]:
             "lifecycles": conn.execute("SELECT * FROM lifecycle_policy ORDER BY id DESC LIMIT 8").fetchall(),
             "releases": conn.execute("SELECT * FROM outbound_sign ORDER BY id DESC LIMIT 8").fetchall(),
         }
+        locked = locked_buckets(conn)
     out = {key: [dict(row) for row in rows] for key, rows in packs.items()}
+    out["buckets"] = [annotate_bucket(row, locked) for row in out["buckets"]]
+    out["sessions"] = [annotate_session(row, locked) for row in out["sessions"]]
     checks = []
     for key, rows in out.items():
         ok = bool(rows)
@@ -36,6 +40,7 @@ def snapshot(ref: str = "") -> dict[str, Any]:
         "ref": ref,
         "pages": out,
         "rules": rules_bundle(),
+        "reconcile": reconcile(),
         "readiness": {"summary_zh": "分片完整性链齐套概览", "checks": checks},
     }
 
@@ -109,6 +114,23 @@ def triage() -> dict[str, Any]:
         if bad:
             items.append({"kind": "链上异常", "ref": title, "text": f"有{bad}条异常状态"})
     items.extend(_review_sessions())
+    rec = reconcile()
+    for leak in rec["valid_ticket_draft_bucket"]:
+        items.append(
+            {
+                "kind": "出站锁定冲突",
+                "ref": leak["bucket_code"],
+                "text": "有效出站票 " + str(leak.get("sign_no") or "") + " 下桶主行仍为草稿",
+            }
+        )
+    for leak in rec["session_counts_locked_bucket"]:
+        items.append(
+            {
+                "kind": "出站锁定冲突",
+                "ref": leak["session_no"],
+                "text": "分片会话详情仍暴露新分片入口（桶 " + str(leak.get("bucket_code") or "") + "）",
+            }
+        )
     from services.rules import all_rule_entries
 
     for entry in all_rule_entries():
